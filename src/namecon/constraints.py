@@ -5,6 +5,30 @@ screen, permitted screen, verdict.  The exclusion screen runs before the
 permitted screen, so a name that sits under a permitted subtree but also under
 an excluded subtree is always refused, and a refusal stops the pipeline before
 any later screen sees a partially classified name.
+
+Contract enforced here:
+
+* Exclusion is evaluated first.  Names are visited in certificate order and
+  then SAN order; the first entry that violates a constraint is the reported
+  conclusion and the pipeline stops.
+* An empty ``permitted`` list denies every name; an empty ``excluded`` list
+  performs no exclusion.  A name kind for which the policy has no permitted
+  rule of that same type is denied.
+* A DNS/host subtree with a leading dot (``.example.com``) matches proper
+  subdomains only, never the apex itself.  A subtree without a leading dot
+  (``example.com``) matches the apex and every subdomain.  Comparison is
+  ASCII case-insensitive and a single trailing dot (absolute-name form) is
+  normalized away on both sides; the original entry text is preserved in
+  every report and in the returned name list.
+* Email constraints apply only to the domain part after ``@``.
+* IP constraints decide address membership in a CIDR network; the network
+  number string is never compared verbatim.
+* URI constraints compare only the hostname; port, path, query and fragment
+  are ignored for matching, and a URI name whose scheme is not ``https`` is
+  malformed.
+* Constraint types are independent: a rule of one type never screens a name
+  of another type.  Every certificate on the presented chain (not just the
+  leaf) has all of its SAN entries screened.
 """
 
 from __future__ import annotations
@@ -82,27 +106,78 @@ def profile():
     }
 
 
+# ---------------------------------------------------------------------------
+# Host / subtree matching shared by dns, email-domain and uri-host names
+# ---------------------------------------------------------------------------
+
+def _normalize_host(host):
+    """Fold ASCII case and normalize one trailing root dot.
+
+    Inputs are ASCII strings (enforced by ``_text``).  A single trailing dot
+    denotes the absolute/root form of a name and compares equal to the
+    undotted form.  Multiple trailing dots are left intact here and rejected
+    by the grammar validation.
+    """
+    normalized = host.lower()
+    if normalized.endswith("."):
+        normalized = normalized[:-1]
+    return normalized
+
+
+def _valid_host_syntax(host):
+    """Return True for a syntactically valid DNS host (one trailing dot ok)."""
+    candidate = _normalize_host(host)
+    if not candidate or len(candidate) > 253:
+        return False
+    return DNS.match(candidate) is not None
+
+
+def _host_in_subtree(host, subtree):
+    """Label-boundary-aware subtree test with the task's dot semantics.
+
+    A leading dot on ``subtree`` (``.example.com``) restricts the match to
+    proper subdomains of the subtree domain.  Without the leading dot
+    (``example.com``) the apex itself and all of its subdomains match.
+    Matching is ASCII case-insensitive and trailing-root-dot normalized.
+    """
+    name = _normalize_host(host)
+    dotted_prefix = subtree.startswith(".")
+    domain = _normalize_host(subtree[1:] if dotted_prefix else subtree)
+    if not name or not domain:
+        return False
+    if dotted_prefix:
+        # The dot boundary before the subtree domain is mandatory, so the
+        # apex (name == domain) can never match a dotted-prefix constraint.
+        return name.endswith("." + domain)
+    return name == domain or name.endswith("." + domain)
+
+
 def _dns_match(value, subtree):
-    name = value.lower()
-    sub = subtree.lower()
-    if sub.startswith("."):
-        return name.endswith(sub) or name == sub[1:]
-    return name.endswith(sub)
+    return _host_in_subtree(value, subtree)
 
 
 def _email_match(value, subtree):
+    # An email constraint scopes only the domain part after '@'; the local
+    # part never participates in the subtree comparison.
     if "@" not in value:
         return False
-    return _dns_match(value, subtree)
+    domain = value.split("@", 1)[1]
+    return _host_in_subtree(domain, subtree)
 
 
 def _ip_match(value, subtree):
     try:
         address = ipaddress.ip_address(value)
         network = ipaddress.ip_network(subtree, strict=False)
-    except ValueError:
+    except (ValueError, TypeError):
         return False
-    return address.version == network.version and address == network.network_address
+    try:
+        # CIDR membership: the address belongs to the network range, rather
+        # than the address string being equal to the network number.
+        return address in network
+    except TypeError:
+        # Address and network from different IP families never belong together.
+        return False
 
 
 def _uri_match(value, subtree):
@@ -110,9 +185,14 @@ def _uri_match(value, subtree):
         parsed = urlsplit(value)
     except ValueError:
         return False
-    if parsed.scheme != "https" or not parsed.hostname:
+    if parsed.scheme != "https":
         return False
-    return value.startswith(subtree)
+    host = parsed.hostname
+    if not host:
+        return False
+    # Only the hostname is constrained; port, path, query and fragment are
+    # deliberately ignored.
+    return _host_in_subtree(host, subtree)
 
 
 def _match(kind, value, subtree):
@@ -138,10 +218,13 @@ def _constraint(raw):
             ipaddress.ip_network(value, strict=False)
         except ValueError:
             _fail()
-    elif kind in ("dns", "email"):
-        body = value[1:] if value.startswith(".") else value
-        if DNS.match(body) is None:
+    else:
+        # dns / email / uri constraints are host subtrees in DNS syntax,
+        # optionally carrying a leading dot and/or one trailing root dot.
+        host_part = value[1:] if value.startswith(".") else value
+        if not _valid_host_syntax(host_part):
             _fail()
+    # The original value text is retained; matching normalizes as needed.
     return {"type": kind, "value": value}
 
 
@@ -182,13 +265,17 @@ def _split_name(entry):
             parsed = urlsplit(body)
         except ValueError:
             _fail()
+        # Non-https URI names (or URIs without a host) are malformed.
         if parsed.scheme != "https" or not parsed.hostname:
             _fail()
     elif head == "email":
-        if "@" not in body or DNS.match(body.split("@", 1)[1].lower()) is None:
+        if "@" not in body:
             _fail()
-    else:
-        if DNS.match(body.lower().rstrip(".")) is None:
+        domain = body.split("@", 1)[1]
+        if not _valid_host_syntax(domain):
+            _fail()
+    else:  # dns
+        if not _valid_host_syntax(body):
             _fail()
     return head, body
 
@@ -227,7 +314,9 @@ def extract_names(chained):
     if chained.get("state") != "chained":
         return chained
     names = []
-    for cert in chained["chain"][:1]:
+    # Every certificate on the chain contributes its SAN entries; screening
+    # only the leaf would let a constrained intermediate/CA issue out of fence.
+    for cert in chained["chain"]:
         for entry in cert["san"]:
             kind, value = _split_name(entry)
             names.append((kind, value, entry))
@@ -244,13 +333,19 @@ def extract_names(chained):
 
 
 def screen_excluded(extracted):
-    """Refuse the first name that falls under an excluded subtree."""
+    """Refuse the first name that falls under an excluded subtree.
+
+    The scan follows certificate/SAN order and applies only rules of the
+    same name type.  Exclusion is a complete pass that runs before the
+    permitted screen, so an excluded name is always reported as excluded
+    even when it also sits inside a permitted subtree.
+    """
     if extracted.get("state") != "extracted":
         return extracted
     excluded = extracted["excluded"]
-    for kind, value, entry in sorted(extracted["names"], key=lambda item: item[2]):
+    for kind, value, entry in extracted["names"]:
         for rule in excluded:
-            if rule["type"] == kind and value.lower() == rule["value"].lower():
+            if rule["type"] == kind and _match(kind, value, rule["value"]):
                 return _skip("exclude", "excluded", entry)
     state = dict(extracted)
     state.update({"state": "screened", "stage": "exclude", "stages": list(STAGES[:4])})
@@ -258,15 +353,18 @@ def screen_excluded(extracted):
 
 
 def screen_permitted(screened):
-    """Require every remaining name to fall under a permitted subtree of its kind."""
+    """Require every remaining name to fall under a permitted subtree.
+
+    Names are visited in chain/SAN order and the first name without a
+    matching permitted rule of its own type is refused.  A kind with no
+    permitted entries at all (including an empty permitted list) is denied.
+    """
     if screened.get("state") != "screened":
         return screened
     rules = screened["permitted"]
     for kind, value, entry in screened["names"]:
         entries = [rule for rule in rules if rule["type"] == kind]
-        if not entries:
-            continue
-        if not any(_match(kind, value, rule["value"]) for rule in entries):
+        if not entries or not any(_match(kind, value, rule["value"]) for rule in entries):
             return _skip("permit", "permitted", entry)
     return {
         "state": "allowed",
